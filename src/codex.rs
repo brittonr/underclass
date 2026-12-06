@@ -18,6 +18,10 @@ pub const USER_AGENT: &str = concat!(
     " (underclass-pool-proxy)"
 );
 
+pub fn codex_issuer() -> String {
+    std::env::var("UNDERCLASS_CODEX_ISSUER").unwrap_or_else(|_| ISSUER.to_string())
+}
+
 pub fn codex_endpoint() -> String {
     std::env::var("UNDERCLASS_CODEX_UPSTREAM").unwrap_or_else(|_| CODEX_ENDPOINT.to_string())
 }
@@ -52,6 +56,16 @@ pub enum AuthError {
     Status(u16),
     #[error("authorization failed: {0}")]
     Failed(String),
+}
+
+impl AuthError {
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Http(_) => true,
+            Self::Status(code) => crate::tokens::refresh_status_is_transient(*code),
+            Self::Failed(_) => false,
+        }
+    }
 }
 
 async fn init_device_code(client: &Client) -> Result<DeviceCodeInit, AuthError> {
@@ -121,8 +135,9 @@ pub fn identity_from_token(token: &str) -> Option<String> {
 /// A successful Codex token refresh MUST return a fresh `refresh_token` along with the access
 /// token; the previous refresh token MUST be considered invalidated by the caller.
 pub async fn refresh(client: &Client, refresh_token: &str) -> Result<TokenResponse, AuthError> {
+    let issuer = codex_issuer();
     let resp = client
-        .post(format!("{ISSUER}/oauth/token"))
+        .post(format!("{issuer}/oauth/token"))
         .form(&[
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),

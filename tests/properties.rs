@@ -11,7 +11,8 @@ use underclass::stats::{self, Dim};
 use underclass::store::UpstreamEvent;
 use underclass::store::{Store, UsageQuery, UsageRecord};
 use underclass::tokens::{
-    ROTATION_INTERVAL_MS, refreshes_with_issuer, rotation_due, status_after_manual_refresh,
+    ROTATION_INTERVAL_MS, refresh_status_is_transient, refreshes_with_issuer, reuse_rotated_token,
+    rotation_due, status_after_manual_refresh, token_is_fresh, token_was_superseded,
 };
 use underclass::usage::{StreamEnd, TokenCounts, UsageDialect, UsageTap};
 
@@ -414,6 +415,61 @@ fn test_manual_refresh_only_recovers_auth_errors(tc: TestCase) {
                 || !refreshes_with_issuer(a.backend)
                 || plan.is_some_and(|p| p.eq_ignore_ascii_case("free"))
         ),
+    }
+}
+
+/// A waiting 401/403 handler reuses a stored token iff the backend refreshes with an issuer,
+/// the stored token is fresh beyond the proactive margin, and it differs from the rejected token.
+/// Superseded detection tracks exactly whether an issuer-refreshed backend already moved past the
+/// token that failed upstream.
+#[hegel::test]
+fn test_rotated_token_reuse_and_supersession_invariants(tc: TestCase) {
+    let backends = BackendId::all();
+    let tokens = [None, Some("tok-a"), Some("tok-b"), Some("tok-c")];
+    let backend = backends[tc.draw(gs::integers::<usize>().max_value(backends.len() - 1))];
+    let mut a = account("acct", backend);
+    a.access_token = tokens[tc.draw(gs::integers::<usize>().max_value(tokens.len() - 1))]
+        .map(str::to_string);
+    a.expires_at = tc.draw(
+        gs::integers::<i64>()
+            .min_value(0)
+            .max_value(20 * 60 * 1000),
+    );
+    let now = tc.draw(
+        gs::integers::<i64>()
+            .min_value(0)
+            .max_value(20 * 60 * 1000),
+    );
+    let used = ["tok-a", "tok-b", "tok-c"][tc.draw(gs::integers::<usize>().max_value(2))];
+
+    let reused = reuse_rotated_token(&a, used, now);
+    let superseded = token_was_superseded(&a, used);
+    let fresh = token_is_fresh(&a, now);
+
+    if let Some(tok) = reused {
+        assert!(refreshes_with_issuer(backend));
+        assert!(fresh);
+        assert!(superseded);
+        assert_ne!(tok, used);
+        assert_eq!(Some(tok.as_str()), a.access_token.as_deref());
+    } else {
+        assert!(!refreshes_with_issuer(backend) || !fresh || !superseded);
+    }
+
+    assert_eq!(
+        superseded,
+        refreshes_with_issuer(backend)
+            && a.access_token.as_deref().is_some_and(|cur| cur != used)
+    );
+}
+
+#[hegel::test]
+fn test_refresh_status_transience_partitions_codes(tc: TestCase) {
+    let status = tc.draw(gs::integers::<u16>().min_value(100).max_value(599));
+    let transient = refresh_status_is_transient(status);
+    assert_eq!(transient, status == 429 || (500..=599).contains(&status));
+    if matches!(status, 400 | 401 | 403) {
+        assert!(!transient);
     }
 }
 

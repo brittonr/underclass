@@ -716,9 +716,12 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
 /// the account MUST be excluded for the rest of the request (without changing its health) and
 /// the next account tried. Upstream error bodies MUST be preserved and
 /// returned when every attempt fails (or a 503 `pool_exhausted` error when no upstream response
-/// was ever received). An upstream 401 or 403 MUST trigger exactly one forced token refresh and one
-/// same-account retry per account per request; a second 401 or 403 (or a failed refresh) MUST classify
-/// the account `AuthFailed` and fail over. A model-scoped refusal MUST NOT cool other models, and
+/// was ever received). An upstream 401 or 403 MUST trigger at most one deduplicated token refresh
+/// (reusing a concurrently rotated fresh token if the store already moved past the rejected token)
+/// and one same-account retry per account per request; a transient issuer refresh error MUST fail
+/// over without marking the account `AuthFailed`; a second 401 or 403 whose token was not
+/// superseded in the store (or a permanent refresh failure) MUST classify the account `AuthFailed`
+/// and fail over. A model-scoped refusal MUST NOT cool other models, and
 /// its upstream response MUST be preserved when no serving account succeeds.
 async fn attempt_account(
     state: &Arc<AppState>,
@@ -763,6 +766,12 @@ async fn attempt_account(
 
     let token = match state.tokens.access_token(&account).await {
         Ok(token) => token,
+        Err(e) if e.is_transient() => {
+            tracing::warn!(request_id = %request_id, error = %e, "token.refresh_transient");
+            report_outcome(state, &selection.account_id, Outcome::Transient);
+            drop(guard);
+            return Attempt::Failover(None);
+        }
         Err(e) => {
             tracing::warn!(request_id = %request_id, error = %e, "token.unavailable");
             report_outcome(state, &selection.account_id, Outcome::AuthFailed);
@@ -947,10 +956,27 @@ async fn attempt_account(
             record.output_tokens = Some(counts.output_tokens);
         }
         persist_usage(&state.store, &record);
-        match state.tokens.force_refresh(&selection.account_id).await {
+        match state
+            .tokens
+            .refresh_after_rejection(&selection.account_id, &token)
+            .await
+        {
             Ok(_) => {
                 drop(guard);
                 return Attempt::Refreshed;
+            }
+            Err(e) if e.is_transient() => {
+                tracing::warn!(request_id = %request_id, error = %e, "token.refresh_transient");
+                report_outcome(state, &selection.account_id, Outcome::Transient);
+                drop(guard);
+                return Attempt::Failover(Some(upstream_error_response(
+                    status,
+                    response_headers
+                        .get(http::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("application/json"),
+                    body_text,
+                )));
             }
             Err(e) => {
                 tracing::warn!(request_id = %request_id, error = %e, "token.refresh_failed");
@@ -1007,7 +1033,20 @@ async fn attempt_account(
                 record.error_code.clone(),
             ));
         }
-        let outcome = backend.classify(status.as_u16(), &body_text, &resp_headers, now_ms());
+        let mut outcome = backend.classify(status.as_u16(), &body_text, &resp_headers, now_ms());
+        if matches!(outcome, Outcome::AuthFailed)
+            && state
+                .store
+                .get_account(&selection.account_id)
+                .is_some_and(|current| crate::tokens::token_was_superseded(&current, &token))
+        {
+            tracing::warn!(
+                request_id = %request_id,
+                backend = %selection.backend.as_str(),
+                "token.stale_rejection"
+            );
+            outcome = Outcome::Transient;
+        }
         if let Outcome::ModelQuotaExhausted { until_ms } = outcome {
             state
                 .pool

@@ -17,6 +17,8 @@ use underclass::proxy::AppState;
 use underclass::store::Store;
 use underclass::tokens::TokenManager;
 
+type OauthRotation = Result<(String, String), u16>;
+
 #[derive(Default)]
 struct MockState {
     failing: BTreeSet<String>,
@@ -31,6 +33,14 @@ struct MockState {
     rotate_on_forbidden: std::collections::HashMap<String, (Arc<Store>, String, String)>,
     disable_on_forbidden: std::collections::HashMap<String, (Arc<AppState>, String)>,
     gates: std::collections::HashMap<String, Arc<ResponseGate>>,
+    barriers: std::collections::HashMap<String, Arc<tokio::sync::Barrier>>,
+    /// Maps a refresh token to the next `(access_token, refresh_token)` or error status from `/oauth/token`.
+    oauth_rotations: std::collections::HashMap<String, VecDeque<OauthRotation>>,
+    oauth_calls: std::collections::HashMap<String, usize>,
+    oauth_delay_ms: std::collections::HashMap<String, u64>,
+    /// Models strict single-active-token invalidation: for any bearer matching a prefix key,
+    /// only the exact active token value is accepted; all older tokens get 401.
+    strict_active_tokens: std::collections::HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -112,6 +122,75 @@ fn mock_opencode_go(
         .into_response()
 }
 
+async fn mock_oauth_token(
+    State(state): State<Arc<Mutex<MockState>>>,
+    body: String,
+) -> Response {
+    let refresh_token = if body.trim_start().starts_with('{') {
+        serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("refresh_token").and_then(|s| s.as_str()).map(str::to_string))
+            .unwrap_or_default()
+    } else {
+        body.split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find_map(|(k, v)| (k == "refresh_token").then(|| v.to_string()))
+            .unwrap_or_default()
+    };
+
+    let delay_ms = {
+        let mut s = state.lock().unwrap();
+        *s.oauth_calls.entry(refresh_token.clone()).or_insert(0) += 1;
+        s.oauth_delay_ms.get(&refresh_token).copied().unwrap_or(0)
+    };
+    if delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
+
+    let next = {
+        let mut s = state.lock().unwrap();
+        let outcome = s
+            .oauth_rotations
+            .get_mut(&refresh_token)
+            .and_then(VecDeque::pop_front);
+        if let Some(Ok((ref access, _))) = outcome {
+            let matching_prefixes: Vec<String> = s
+                .strict_active_tokens
+                .keys()
+                .filter(|prefix| access.starts_with(prefix.as_str()))
+                .cloned()
+                .collect();
+            for prefix in matching_prefixes {
+                s.strict_active_tokens.insert(prefix, access.clone());
+            }
+        }
+        outcome
+    };
+
+    match next {
+        Some(Ok((access_token, new_refresh_token))) => (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "access_token": access_token,
+                "refresh_token": new_refresh_token,
+                "expires_in": 3600,
+            })),
+        )
+            .into_response(),
+        Some(Err(code)) => (
+            axum::http::StatusCode::from_u16(code)
+                .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+            axum::Json(serde_json::json!({"error": "refresh_error"})),
+        )
+            .into_response(),
+        None => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"error": "invalid_grant"})),
+        )
+            .into_response(),
+    }
+}
+
 async fn mock_responses(
     State(state): State<Arc<Mutex<MockState>>>,
     headers: axum::http::HeaderMap,
@@ -126,10 +205,31 @@ async fn mock_responses(
         .to_string();
     let wants_stream = body.contains("\"stream\": true") || body.contains("\"stream\":true");
 
+    let barrier = state.lock().unwrap().barriers.get(&bearer).cloned();
+    if let Some(barrier) = barrier {
+        barrier.wait().await;
+    }
     let gate = state.lock().unwrap().gates.remove(&bearer);
     if let Some(gate) = gate {
         gate.entered.notify_one();
         gate.release.notified().await;
+    }
+    let strict_rejected = {
+        let s = state.lock().unwrap();
+        s.strict_active_tokens
+            .iter()
+            .any(|(prefix, active)| bearer.starts_with(prefix.as_str()) && bearer != *active)
+    };
+    if strict_rejected {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "application/json".to_string(),
+            )],
+            r#"{"error":{"code":"authentication_error","message":"stale token"}}"#.to_string(),
+        )
+            .into_response();
     }
     if state.lock().unwrap().server_errors.contains(&bearer) {
         return (
@@ -455,6 +555,7 @@ fn mock_upstream() -> &'static Arc<Mutex<MockState>> {
                 .unwrap();
             runtime.block_on(async move {
                 let app = axum::Router::new()
+                    .route("/oauth/token", axum::routing::post(mock_oauth_token))
                     .fallback(mock_responses)
                     .with_state(served);
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -466,8 +567,13 @@ fn mock_upstream() -> &'static Arc<Mutex<MockState>> {
         let addr = rx.recv().expect("mock upstream failed to bind");
         unsafe {
             std::env::set_var("UNDERCLASS_CODEX_UPSTREAM", format!("http://{addr}"));
+            std::env::set_var("UNDERCLASS_CODEX_ISSUER", format!("http://{addr}"));
             std::env::set_var("UNDERCLASS_COPILOT_UPSTREAM", format!("http://{addr}"));
             std::env::set_var("UNDERCLASS_CLAUDE_UPSTREAM", format!("http://{addr}"));
+            std::env::set_var(
+                "UNDERCLASS_CLAUDE_TOKEN_URL",
+                format!("http://{addr}/oauth/token"),
+            );
             std::env::set_var("UNDERCLASS_OPENCODE_GO_UPSTREAM", format!("http://{addr}"));
         }
         format!("http://{addr}")
@@ -2429,6 +2535,253 @@ async fn e2e_opencode_go_spent_allowance_cools_only_the_refused_model() {
     );
     assert_eq!(
         store.get_account("go-spent-1").unwrap().status,
+        AccountStatus::Healthy
+    );
+}
+
+/// Reproduces the 2026-12-06 production incident: four concurrent Codex requests all hit 401 on an
+/// expired token while the upstream invalidates any prior token as soon as a newer one is minted.
+/// Only one OAuth refresh may run; the waiting requests must reuse the rotated token and all four
+/// must succeed with the account staying Healthy.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_concurrent_401_deduplicates_codex_refresh_and_stays_healthy() {
+    let mock = mock_upstream();
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.set_catalog(BackendId::Codex, &[model("gpt-6.2-sol")]);
+    let mut acct = codex_account("codex-herd", "strict-herd-v1");
+    acct.refresh_token = Some("rf-herd-1".into());
+    store.upsert_account(&acct);
+
+    {
+        let mut m = mock.lock().unwrap();
+        m.strict_active_tokens
+            .insert("strict-herd-".into(), "strict-herd-expired".into());
+        m.barriers.insert(
+            "strict-herd-v1".into(),
+            Arc::new(tokio::sync::Barrier::new(4)),
+        );
+        m.oauth_delay_ms.insert("rf-herd-1".into(), 60);
+        m.oauth_rotations.insert(
+            "rf-herd-1".into(),
+            VecDeque::from([Ok(("strict-herd-v2".into(), "rf-herd-2".into()))]),
+        );
+        m.oauth_rotations.insert(
+            "rf-herd-2".into(),
+            VecDeque::from([Ok(("strict-herd-v3".into(), "rf-herd-3".into()))]),
+        );
+        m.oauth_rotations.insert(
+            "rf-herd-3".into(),
+            VecDeque::from([Ok(("strict-herd-v4".into(), "rf-herd-4".into()))]),
+        );
+    }
+
+    let (base, _) = spawn_app(store.clone(), 400).await;
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let base = base.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = post_model(&base, "gpt-6.2-sol", Some(&format!("herd-{i}"))).await;
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            (status, body)
+        }));
+    }
+    for handle in handles {
+        let (status, body) = handle.await.unwrap();
+        assert_eq!(status, 200, "concurrent 401 retry must succeed: {body}");
+        assert!(
+            body.contains("strict-herd-v2"),
+            "all four retries must use the single rotated token v2, got: {body}"
+        );
+    }
+
+    let m = mock.lock().unwrap();
+    assert_eq!(
+        m.oauth_calls.get("rf-herd-1").copied().unwrap_or(0),
+        1,
+        "exactly one OAuth refresh must run for the first token"
+    );
+    assert_eq!(
+        m.oauth_calls.get("rf-herd-2").copied().unwrap_or(0),
+        0,
+        "waiting 401 handlers must NOT trigger a second rotation"
+    );
+    assert_eq!(
+        m.strict_active_tokens
+            .get("strict-herd-")
+            .map(String::as_str),
+        Some("strict-herd-v2")
+    );
+    drop(m);
+
+    let saved = store.get_account("codex-herd").unwrap();
+    assert_eq!(saved.status, AccountStatus::Healthy);
+    assert_eq!(saved.access_token.as_deref(), Some("strict-herd-v2"));
+    assert_eq!(saved.refresh_token.as_deref(), Some("rf-herd-2"));
+}
+
+/// Concurrent requests arriving while a Codex token is within the proactive refresh margin must
+/// trigger exactly one OAuth rotation instead of rotating N times back to back.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_concurrent_proactive_refresh_deduplicates_rotation() {
+    let mock = mock_upstream();
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.set_catalog(BackendId::Codex, &[model("gpt-6.2-sol")]);
+    let mut acct = codex_account("codex-proactive", "strict-pro-v1");
+    acct.refresh_token = Some("rf-pro-1".into());
+    // Inside PROACTIVE_REFRESH_MARGIN_MS so every concurrent request takes the refresh path.
+    acct.expires_at = now_ms() + 1_000;
+    store.upsert_account(&acct);
+
+    {
+        let mut m = mock.lock().unwrap();
+        m.strict_active_tokens
+            .insert("strict-pro-".into(), "strict-pro-v1".into());
+        m.oauth_delay_ms.insert("rf-pro-1".into(), 60);
+        m.oauth_rotations.insert(
+            "rf-pro-1".into(),
+            VecDeque::from([Ok(("strict-pro-v2".into(), "rf-pro-2".into()))]),
+        );
+        m.oauth_rotations.insert(
+            "rf-pro-2".into(),
+            VecDeque::from([Ok(("strict-pro-v3".into(), "rf-pro-3".into()))]),
+        );
+    }
+
+    let (base, _) = spawn_app(store.clone(), 400).await;
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let base = base.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = post_model(&base, "gpt-6.2-sol", Some(&format!("pro-{i}"))).await;
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            (status, body)
+        }));
+    }
+    for handle in handles {
+        let (status, body) = handle.await.unwrap();
+        assert_eq!(status, 200, "proactive refresh request must succeed: {body}");
+        assert!(body.contains("strict-pro-v2"), "got: {body}");
+    }
+
+    let m = mock.lock().unwrap();
+    assert_eq!(m.oauth_calls.get("rf-pro-1").copied().unwrap_or(0), 1);
+    assert_eq!(m.oauth_calls.get("rf-pro-2").copied().unwrap_or(0), 0);
+    drop(m);
+
+    assert_eq!(
+        store.get_account("codex-proactive").unwrap().status,
+        AccountStatus::Healthy
+    );
+}
+
+/// If a request's post-refresh retry gets a 401 because a scheduled/manual rotation already
+/// replaced its token in flight, the stale rejection must not mark the account `AuthError`.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_superseded_token_rejection_does_not_mark_auth_error() {
+    let mock = mock_upstream();
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.set_catalog(BackendId::Codex, &[model("gpt-6.2-sol")]);
+    let mut acct = codex_account("codex-superseded", "strict-sup-v1");
+    acct.refresh_token = Some("rf-sup-1".into());
+    store.upsert_account(&acct);
+
+    let gate = Arc::new(ResponseGate::default());
+    {
+        let mut m = mock.lock().unwrap();
+        m.strict_active_tokens
+            .insert("strict-sup-".into(), "strict-sup-expired".into());
+        m.oauth_rotations.insert(
+            "rf-sup-1".into(),
+            VecDeque::from([Ok(("strict-sup-v2".into(), "rf-sup-2".into()))]),
+        );
+        m.oauth_rotations.insert(
+            "rf-sup-2".into(),
+            VecDeque::from([Ok(("strict-sup-v3".into(), "rf-sup-3".into()))]),
+        );
+        m.gates.insert("strict-sup-v2".into(), gate.clone());
+    }
+
+    let resets = Arc::new(underclass::resets::ResetManager::new(
+        reqwest::Client::new(),
+        "http://127.0.0.1:1".to_string(),
+        false,
+    ));
+    let (base, state) =
+        spawn_app_with_resets(store.clone(), 400, resets, reqwest::Client::new()).await;
+
+    let base_req = base.clone();
+    let req_task = tokio::spawn(async move { post_model(&base_req, "gpt-6.2-sol", None).await });
+
+    // Wait until the post-refresh retry is in flight with v2, then simulate scheduled rotation v2 -> v3.
+    gate.entered.notified().await;
+    let rotated = state
+        .tokens
+        .force_refresh("codex-superseded")
+        .await
+        .expect("scheduled rotation must succeed");
+    assert_eq!(rotated, "strict-sup-v3");
+    gate.release.notify_one();
+
+    let resp = req_task.await.unwrap();
+    assert_eq!(
+        resp.status(),
+        401,
+        "stale retry still surfaces upstream 401 when no spare exists"
+    );
+
+    // Crucial invariant: the account MUST remain Healthy with v3, NOT poisoned to AuthError.
+    let saved = store.get_account("codex-superseded").unwrap();
+    assert_eq!(
+        saved.status,
+        AccountStatus::Healthy,
+        "a 401 on a superseded token must never strand the account in auth_error"
+    );
+    assert_eq!(saved.access_token.as_deref(), Some("strict-sup-v3"));
+
+    // Next request must immediately succeed with v3.
+    let follow_up = post_model(&base, "gpt-6.2-sol", None).await;
+    assert_eq!(follow_up.status(), 200);
+    assert!(follow_up.text().await.unwrap().contains("strict-sup-v3"));
+}
+
+/// A transient 503 from the OAuth issuer during a 401 refresh must fail over without poisoning
+/// the account into `AuthError`.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_transient_issuer_503_does_not_mark_auth_error() {
+    let mock = mock_upstream();
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.set_catalog(BackendId::Codex, &[model("gpt-6.2-sol")]);
+    let mut acct = codex_account("codex-transient-oauth", "strict-tr-v1");
+    acct.refresh_token = Some("rf-tr-1".into());
+    store.upsert_account(&acct);
+
+    {
+        let mut m = mock.lock().unwrap();
+        m.strict_active_tokens
+            .insert("strict-tr-".into(), "strict-tr-expired".into());
+        m.oauth_rotations.insert(
+            "rf-tr-1".into(),
+            VecDeque::from([Err(503), Ok(("strict-tr-v2".into(), "rf-tr-2".into()))]),
+        );
+    }
+
+    let (base, _) = spawn_app(store.clone(), 400).await;
+    let first = post_model(&base, "gpt-6.2-sol", None).await;
+    assert_eq!(first.status(), 401);
+    assert_eq!(
+        store.get_account("codex-transient-oauth").unwrap().status,
+        AccountStatus::Healthy,
+        "transient issuer 503 must not mark the account auth_error"
+    );
+
+    // Once the issuer recovers, the next request refreshes and succeeds automatically.
+    let second = post_model(&base, "gpt-6.2-sol", None).await;
+    assert_eq!(second.status(), 200);
+    assert!(second.text().await.unwrap().contains("strict-tr-v2"));
+    assert_eq!(
+        store.get_account("codex-transient-oauth").unwrap().status,
         AccountStatus::Healthy
     );
 }

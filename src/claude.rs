@@ -32,6 +32,11 @@ pub fn api_base() -> String {
     std::env::var("UNDERCLASS_CLAUDE_UPSTREAM").unwrap_or_else(|_| API_BASE.to_string())
 }
 
+/// The Claude OAuth token URL. Overridable so tests can point at a mock issuer.
+pub fn token_url() -> String {
+    std::env::var("UNDERCLASS_CLAUDE_TOKEN_URL").unwrap_or_else(|_| TOKEN_URL.to_string())
+}
+
 pub const UNIFIED_STATUS: &str = "anthropic-ratelimit-unified-status";
 pub const UNIFIED_RESET: &str = "anthropic-ratelimit-unified-reset";
 pub const UNIFIED_CLAIM: &str = "anthropic-ratelimit-unified-representative-claim";
@@ -55,6 +60,16 @@ pub enum AuthError {
     Status(u16),
     #[error("authorization failed: {0}")]
     Failed(String),
+}
+
+impl AuthError {
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Http(_) => true,
+            Self::Status(code) => crate::tokens::refresh_status_is_transient(*code),
+            Self::Failed(_) => false,
+        }
+    }
 }
 
 /// The scope a Claude 429 applies to.
@@ -882,8 +897,9 @@ fn refresh_body(refresh_token: &str) -> Value {
 
 /// Refreshes an access token. The refresh token rotates, so the caller must persist the new one.
 pub async fn refresh(client: &Client, refresh_token: &str) -> Result<TokenResponse, AuthError> {
+    let url = token_url();
     let resp = client
-        .post(TOKEN_URL)
+        .post(url)
         .header("content-type", "application/json")
         .json(&refresh_body(refresh_token))
         .send()
